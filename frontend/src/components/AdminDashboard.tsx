@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { api, AdminComplaintItem } from '../api';
-import { resolveUploadedFileUrl } from '../mediaUrl';
+import { useMediaUrl } from '../mediaUrl';
 import { formatTimeLabel } from '../timeUtils';
 import {
   ShieldAlert,
@@ -48,6 +48,12 @@ export const AdminDashboard: React.FC = () => {
   };
 
   const selected = complaints.find(c => c.id === selectedId) || null;
+
+  // Signed URLs for the selected complaint's evidence (private bucket).
+  const workerPhotoUrl = useMediaUrl(selected?.worker.profilePhotoKey);
+  const checkInPhotoUrl = useMediaUrl(selected?.application?.checkInPhoto);
+  const checkOutPhotoUrl = useMediaUrl(selected?.application?.checkOutPhoto);
+  const paymentProofUrl = useMediaUrl(selected?.application?.paymentProofKey);
 
   const openComplaint = (c: AdminComplaintItem) => {
     setSelectedId(c.id);
@@ -264,9 +270,9 @@ export const AdminDashboard: React.FC = () => {
                     {selected.application.paymentReference && (
                       <div className="text-slate-600">Reference/UTR: <span className="font-mono">{selected.application.paymentReference}</span></div>
                     )}
-                    {selected.application.paymentProofKey && (
+                    {selected.application.paymentProofKey && paymentProofUrl && (
                       <a
-                        href={resolveUploadedFileUrl(selected.application.paymentProofKey)!}
+                        href={paymentProofUrl}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="inline-block text-emerald-700 underline font-bold"
@@ -283,9 +289,9 @@ export const AdminDashboard: React.FC = () => {
             <div className="space-y-2">
               <h4 className="text-xs font-extrabold uppercase text-slate-400 tracking-wider">Work Photo Evidence</h4>
               <div className="grid grid-cols-3 gap-3">
-                {renderPhoto('Profile Photo', resolveUploadedFileUrl(selected.worker.profilePhotoKey), 'border-slate-300')}
-                {renderPhoto('In-Time Photo', resolveUploadedFileUrl(selected.application?.checkInPhoto), 'border-emerald-300')}
-                {renderPhoto('Out-Time Photo', resolveUploadedFileUrl(selected.application?.checkOutPhoto), 'border-amber-300')}
+                {renderPhoto('Profile Photo', workerPhotoUrl, 'border-slate-300')}
+                {renderPhoto('In-Time Photo', checkInPhotoUrl, 'border-emerald-300')}
+                {renderPhoto('Out-Time Photo', checkOutPhotoUrl, 'border-amber-300')}
               </div>
             </div>
 

@@ -129,9 +129,8 @@ export const WorkerDashboard: React.FC<WorkerDashboardProps> = ({ user, activeTa
     setSuccessMsg(null);
     setUploadProgress("Uploading check-in photo...");
     try {
-      const presigned = await api.getPresignedUrl('checkInPhoto', file.name);
-      await api.uploadToPresignedUrl(presigned.uploadUrl, file);
-      const photoKey = presigned.objectKey;
+      const uploaded = await api.uploadFile('checkInPhoto', file);
+      const photoKey = uploaded.objectKey;
 
       setUploadProgress("Acquiring Geotag...");
       navigator.geolocation.getCurrentPosition(
@@ -180,9 +179,8 @@ export const WorkerDashboard: React.FC<WorkerDashboardProps> = ({ user, activeTa
     setSuccessMsg(null);
     setUploadProgress("Uploading check-out photo...");
     try {
-      const presigned = await api.getPresignedUrl('checkOutPhoto', file.name);
-      await api.uploadToPresignedUrl(presigned.uploadUrl, file);
-      const photoKey = presigned.objectKey;
+      const uploaded = await api.uploadFile('checkOutPhoto', file);
+      const photoKey = uploaded.objectKey;
 
       setUploadProgress("Acquiring Geotag...");
       navigator.geolocation.getCurrentPosition(

@@ -2,8 +2,10 @@ const API_BASE = import.meta.env.VITE_API_BASE || '/api';
 
 export interface User {
   id: string;
-  phone: string;
+  phone: string | null;
   role: 'AGENT' | 'WORKER' | 'ADMIN';
+  supabaseUid?: string | null;
+  authEmail?: string | null;
   hasProfile?: boolean;
   workerProfile?: WorkerProfile | null;
   agentProfile?: AgentProfile | null;
@@ -159,10 +161,17 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ phone, code, role }),
     }),
-  loginWithGoogle: (idToken: string, requestedRole: 'AGENT' | 'WORKER') =>
+  // Supabase access token verified server-side, then exchanged for the app JWT.
+  loginWithSupabase: (accessToken: string, requestedRole: 'AGENT' | 'WORKER') =>
     request<{ token: string; user: User }>('/auth/google', {
       method: 'POST',
-      body: JSON.stringify({ idToken, requestedRole }),
+      body: JSON.stringify({ accessToken, requestedRole }),
+    }),
+  // Links an existing Firebase-backed account. Requires BOTH tokens.
+  linkLegacyIdentity: (accessToken: string, idToken: string) =>
+    request<{ token: string; user: User; message: string }>('/auth/link-legacy', {
+      method: 'POST',
+      body: JSON.stringify({ accessToken, idToken }),
     }),
   getMe: () => request<{ user: User }>('/auth/me'),
 
@@ -265,34 +274,35 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ checkOutPhoto, latitude, longitude }),
     }),
-  // S3 Presigned Upload
-  getPresignedUrl: (fileType: 'profilePhoto' | 'idProof' | 'checkInPhoto' | 'checkOutPhoto' | 'paymentProof', fileName: string) =>
-    request<{ uploadUrl: string; objectKey: string; fileUrl: string; isMock?: boolean }>('/upload/presigned-url', {
+  // Uploads through the backend, which validates type/size and writes to the
+  // private Supabase bucket. Service-role credentials never reach the browser.
+  // No URL is returned: reads go through getMediaUrl below.
+  uploadFile: async (
+    fileType: 'profilePhoto' | 'idProof' | 'checkInPhoto' | 'checkOutPhoto' | 'paymentProof',
+    file: File
+  ): Promise<{ objectKey: string; isRestricted: boolean }> => {
+    const token = getAuthToken();
+    const query = new URLSearchParams({ fileType, fileName: file.name });
+    const res = await fetch(`${API_BASE}/upload/file?${query.toString()}`, {
       method: 'POST',
-      body: JSON.stringify({ fileType, fileName }),
-    }),
-  uploadToPresignedUrl: async (uploadUrl: string, file: File) => {
-    const res = await fetch(uploadUrl, {
-      method: 'PUT',
-      headers: { 'Content-Type': file.type },
+      headers: {
+        'Content-Type': file.type || 'application/octet-stream',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
       body: file,
     });
+
+    const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      // S3 returns a small XML <Error> document with the real reason (e.g. AccessDenied,
-      // SignatureDoesNotMatch, InvalidAccessKeyId). Surface its code/message so upload
-      // failures are diagnosable instead of a generic message. The upload URL itself is
-      // never included — it is a live capability.
-      const body = await res.text().catch(() => '');
-      const code = (body.match(/<Code>(.*?)<\/Code>/) || [])[1];
-      const message = (body.match(/<Message>(.*?)<\/Message>/) || [])[1];
-      throw new Error(
-        code
-          ? `Failed to upload file (HTTP ${res.status}, ${code}: ${message || 'no message returned'}).`
-          : `Failed to upload file (HTTP ${res.status}).`
-      );
+      throw new Error(data.error || `Failed to upload file (HTTP ${res.status}).`);
     }
-    return true;
+    return data;
   },
+
+  // Requests a short-lived signed URL for a private-bucket object. The backend
+  // authorizes the requester before signing (ID proofs: owner or Admin only).
+  getMediaUrl: (objectKey: string) =>
+    request<{ url: string; expiresAt: string }>(`/upload/media-url?key=${encodeURIComponent(objectKey)}`),
 
   // ID Proof
   getIdProofBlobUrl: async (role: 'worker' | 'agent', userId: string): Promise<string> => {

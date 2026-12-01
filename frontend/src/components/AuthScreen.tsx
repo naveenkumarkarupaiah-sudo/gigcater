@@ -1,33 +1,48 @@
 import React, { useState } from 'react';
-import { api, setAuthToken, User } from '../api';
-import { Utensils, ShieldCheck, UserCheck, Clock, DollarSign, Award, ArrowRight, Percent } from 'lucide-react';
+import { User } from '../api';
+import { Utensils, ShieldCheck, UserCheck, Clock, DollarSign, Award, ArrowRight, Percent, Link2 } from 'lucide-react';
+import { LEGACY_ID_TOKEN_KEY, startGoogleSignIn } from '../supabase';
 
 interface AuthScreenProps {
   onSuccess: (user: User) => void;
+  initialError?: string | null;
 }
 
-export const AuthScreen: React.FC<AuthScreenProps> = ({ onSuccess }) => {
+export const AuthScreen: React.FC<AuthScreenProps> = ({ onSuccess, initialError }) => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // Supabase Google OAuth redirects back to this page. The role is remembered in
+  // localStorage and the session is exchanged for the app JWT on return (App.tsx).
   const handleGoogleLogin = async (selectedRole: 'AGENT' | 'WORKER') => {
     setLoading(true);
     setError(null);
     try {
-      // Sign in with Google using Firebase Auth
-      const { signInWithPopup, getIdToken } = await import('firebase/auth');
-      // Import auth and provider from our firebase config
-      const { auth, googleProvider } = await import('../firebase');
-      const result = await signInWithPopup(auth, googleProvider);
-      const idToken = await getIdToken(result.user);
-      // Send token to backend
-      const res = await api.loginWithGoogle(idToken, selectedRole);
-      setAuthToken(res.token);
-      onSuccess(res.user);
+      await startGoogleSignIn(selectedRole);
     } catch (err: any) {
       console.error(err);
       setError(err.message || 'Google login failed.');
-    } finally {
+      setLoading(false);
+    }
+  };
+
+  // One-time migration path for accounts that still exist under Firebase.
+  // Proves the legacy identity with a Firebase token, then proves the new
+  // identity with the Supabase OAuth session; the backend links only when both
+  // verify. Requires no matching by email.
+  const handleLinkExistingAccount = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const { signInWithPopup } = await import('firebase/auth');
+      const { auth, googleProvider } = await import('../firebase');
+      const result = await signInWithPopup(auth, googleProvider);
+      const idToken = await result.user.getIdToken();
+      sessionStorage.setItem(LEGACY_ID_TOKEN_KEY, idToken);
+      await startGoogleSignIn('WORKER');
+    } catch (err: any) {
+      console.error(err);
+      setError(err.message || 'Could not verify the existing account.');
       setLoading(false);
     }
   };
@@ -104,9 +119,9 @@ return (
             <p className="text-xs text-slate-500 mt-1 font-medium">Select your portal role to log in instantly</p>
           </div>
 
-          {error && (
+          {(error || initialError) && (
             <div className="mb-6 bg-red-50 border border-red-200 text-red-700 text-xs rounded-2xl p-3.5 font-semibold text-center">
-              {error}
+              {error || initialError}
             </div>
           )}
 
@@ -149,8 +164,18 @@ return (
             </button>
           </div>
 
-          <p className="text-[10px] text-slate-400 font-medium mt-6 text-center">
-            * Verification phone numbers and test tokens are generated automatically.
+          <button
+            type="button"
+            onClick={handleLinkExistingAccount}
+            disabled={loading}
+            className="mt-5 w-full flex items-center justify-center gap-2 text-[11px] font-bold text-slate-500 hover:text-emerald-700 transition disabled:opacity-60"
+          >
+            <Link2 className="w-3.5 h-3.5" />
+            Already had a GigCater account? Link it safely
+          </button>
+
+          <p className="text-[10px] text-slate-400 font-medium mt-4 text-center">
+            * Sign-in is secured by Google. Existing accounts keep their history and role.
           </p>
         </div>
       </div>

@@ -1,214 +1,193 @@
 import express, { Router, Response } from 'express';
-import fs from 'fs';
 import path from 'path';
 import { authenticate, requireRole, AuthRequest } from '../middleware/auth';
-import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
-import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+import { prisma } from '../prisma';
+import {
+  STORAGE_BUCKET,
+  checkBucket,
+  createSignedObjectUrl,
+  uploadObject,
+} from '../supabase';
+import {
+  UploadValidationError,
+  applicationMediaKeyFilter,
+  assertValidSize,
+  buildObjectKey,
+  canReadObject,
+  isAllowedMimeType,
+  isRestrictedFileType,
+  isUploadFileType,
+  parseObjectKey,
+  requiresApplicationOwnership,
+} from '../utils/upload-validation';
 
 const router = Router();
 
-// Local disk location backing the mock S3 upload, so files survive to be viewed later
-// (e.g. by an agent reviewing a worker's profile photo or check-in/out photos).
+// Legacy local disk location, still served read-only via /media so photos
+// uploaded before the Supabase migration remain viewable on existing deployments.
 export const STORAGE_ROOT = path.join(process.cwd(), 'storage');
 
-// Single source of truth for the region used by the client, the presigner, the
-// file URL and the fail-closed validation below.
-const S3_REGION = process.env.AWS_REGION || 'us-east-1';
-const VALID_REGIONS = ['ap-south-1']; // Only ap-south-1 (Mumbai) is valid for the gigcater bucket
+/**
+ * POST /api/upload/file?fileType=profilePhoto&fileName=photo.jpg
+ *
+ * The browser sends the raw file body. The server validates the authenticated
+ * user, file type, MIME type and size, then uploads with the service-role key
+ * into the single private bucket. Service credentials never reach the browser.
+ * Reads go through GET /api/upload/media-url, which authorizes and returns a
+ * short-lived signed URL.
+ */
+router.post(
+  '/file',
+  authenticate,
+  requireRole(['WORKER', 'AGENT']),
+  express.raw({ type: '*/*', limit: '12mb' }),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const { fileType, fileName } = req.query;
 
-const s3Client = new S3Client({
-  region: S3_REGION,
-  credentials: {
-    accessKeyId: process.env.AWS_ACCESS_KEY_ID || 'mock_access_key',
-    secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY || 'mock_secret_key',
-  },
-  // SDK >= 3.729 signs the CRC32 of an EMPTY body (AAAAAA==) into presigned PUT
-  // URLs by default. Browsers PUT the real file but cannot satisfy that signed
-  // checksum, so S3 rejects the upload. Only calculate checksums when the
-  // operation actually requires one.
-  requestChecksumCalculation: 'WHEN_REQUIRED',
-  responseChecksumValidation: 'WHEN_REQUIRED',
-});
+      if (!isUploadFileType(fileType)) {
+        return res.status(400).json({ error: 'Invalid or missing fileType.' });
+      }
 
-// Diagnostics: reads the ACTUAL resolved region from the S3 client configuration
-// (not just process.env), plus the URL hostname/signing scope. Never logs credentials or full URLs.
-async function getS3Diagnostics(): Promise<{ region: string; hostname: string; signingRegion: string; warning?: string }> {
-  // Resolve the region the client will actually sign with (config.region is a provider)
-  const region = await s3Client.config.region();
-  // The hostname embedded in presigned URLs
-  const hostname = `s3.${region}.amazonaws.com`;
-  // The signing region embedded in the X-Amz-Credential scope
-  const signingRegion = region;
-  let warning: string | undefined;
-  if (!VALID_REGIONS.includes(region) || hostname.includes('ap-south-db')) {
-    warning = `⚠ S3 client resolved region '${region}' is not the verified gigcater bucket region 'ap-south-1'. Expected hostname s3.ap-south-1.amazonaws.com.`;
-  }
-  return { region, hostname, signingRegion, warning };
-}
+      if (typeof fileName !== 'string' || !fileName.trim()) {
+        return res.status(400).json({ error: 'fileName is required.' });
+      }
 
-// Log diagnostics on module load (safe - no secrets exposed)
-void getS3Diagnostics()
-  .then((diag) => {
-    if (diag.warning) console.warn(diag.warning);
-    else console.log(`✓ S3 diagnostics: region=${diag.region}, hostname=${diag.hostname}, signingRegion=${diag.signingRegion}`);
-  })
-  .catch((err) => console.error('S3 diagnostics failed:', err instanceof Error ? err.message : err));
+      if (!isAllowedMimeType(fileType, req.headers['content-type'])) {
+        return res.status(415).json({
+          error: `Unsupported content type for ${fileType}. Allowed: ${
+            fileType === 'idProof' ? 'JPEG, PNG, WebP or PDF' : 'JPEG, PNG or WebP'
+          }.`,
+        });
+      }
 
-// Exposed for tests/diagnostics only — does not contain secrets.
-export { s3Client, getS3Diagnostics };
+      const buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      assertValidSize(fileType, buffer.length);
 
-// POST /api/upload/presigned-url - Generate pre-signed URL for uploading files
-// (Worker profile photo/ID proof/attendance photos, or Agent profile photo/ID proof/payment proof)
-router.post('/presigned-url', authenticate, requireRole(['WORKER', 'AGENT']), async (req: AuthRequest, res: Response) => {
-  try {
-    const { fileType, fileName } = req.body; // e.g. 'profilePhoto', 'idProof', 'checkInPhoto', 'checkOutPhoto', 'paymentProof'
+      const objectKey = buildObjectKey(req.user!.id, fileType, fileName);
+      const contentType = (req.headers['content-type'] as string).split(';')[0].trim().toLowerCase();
 
-    if (!fileName) {
-      return res.status(400).json({ error: 'fileName is required.' });
-    }
+      await uploadObject(STORAGE_BUCKET(), objectKey, buffer, contentType);
 
-    // --- Region validation: reject if effective region does not match the verified gigcater bucket region ---
-    // Resolve the region from the actual client so validation and signing can never diverge.
-    const effectiveRegion = await s3Client.config.region();
-    if (!VALID_REGIONS.includes(effectiveRegion)) {
-      return res.status(400).json({
-        error: `S3 region configuration error: effective region '${effectiveRegion}' does not match the verified gigcater bucket region 'ap-south-1'. Set AWS_REGION=ap-south-1 in the production environment.`,
-      });
-    }
-    // ---------------------------------------------------
-
-    // ID proof documents are sensitive — store them under a "private" prefix that the
-    // public /media static route refuses to serve (see index.ts). Everything else
-    // (profile photos, attendance/payment photos) stays under "uploads" and is publicly viewable.
-    const isPrivate = fileType === 'idProof';
-    const timestamp = Date.now();
-    const cleanFileName = fileName.replace(/[^a-zA-Z0-9.-]/g, '_');
-    const objectKey = `${isPrivate ? 'private' : 'uploads'}/user_${req.user!.id}/${fileType || 'file'}_${timestamp}_${cleanFileName}`;
-    const bucketName = process.env.AWS_S3_BUCKET || 'gigcater-uploads';
-
-    // If actual AWS credentials are provided, generate a real presigned S3 URL
-    if (process.env.AWS_ACCESS_KEY_ID && process.env.AWS_ACCESS_KEY_ID !== 'mock_access_key') {
-      const command = new PutObjectCommand({
-        Bucket: bucketName,
-        Key: objectKey,
-        ContentType: req.body.contentType || 'application/octet-stream',
-      });
-
-      const uploadUrl = await getSignedUrl(s3Client, command, { expiresIn: 3600 });
-      return res.json({
-        uploadUrl,
+      // No URL is returned: the browser must request a signed URL for the key,
+      // and the server decides whether this requester may read it.
+      return res.status(201).json({
         objectKey,
-        fileUrl: `https://${bucketName}.s3.${S3_REGION}.amazonaws.com/${objectKey}`,
+        isRestricted: isRestrictedFileType(fileType),
       });
+    } catch (error: any) {
+      if (error instanceof UploadValidationError) {
+        return res.status(error.status).json({ error: error.message });
+      }
+
+      // Body-parser rejects oversize payloads before our handler runs; surface a
+      // clear message instead of a generic 500 when that path is hit.
+      if (error?.type === 'entity.too.large') {
+        return res.status(413).json({ error: 'File is too large. Maximum upload size is 10MB.' });
+      }
+
+      console.error('[UPLOAD] Supabase Storage upload failed:', error?.message || error);
+      return res.status(502).json({ error: 'File storage is temporarily unavailable. Please try again.' });
+    }
+  }
+);
+
+/**
+ * GET /api/upload/media-url?key=<objectKey>
+ *
+ * Authorizes the requester for the object and returns a short-lived signed URL.
+ * The bucket stays private, so this is the only way the browser can load media.
+ *   - ID proofs: their owner and Admins.
+ *   - Profile photos: any authenticated user.
+ *   - Check-in/check-out and payment photos: the application's worker, the Agent
+ *     that owns the application's event, and Admins. Ownership comes from the
+ *     database application row, not from the key's owner prefix.
+ */
+router.get('/media-url', authenticate, async (req: AuthRequest, res: Response) => {
+  try {
+    const key = req.query.key;
+
+    if (typeof key !== 'string' || !key.trim()) {
+      return res.status(400).json({ error: 'A storage object key is required.' });
     }
 
-    // Dev mode / Mock S3 response — file is actually persisted to local disk (see PUT handler
-    // below) and served back from /media, so uploaded photos are really viewable afterwards.
-    const mockUploadUrl = `http://localhost:${process.env.PORT || 5000}/api/upload/mock-s3-upload?key=${encodeURIComponent(objectKey)}`;
-    const mockFileUrl = `http://localhost:${process.env.PORT || 5000}/media/${objectKey}`;
+    const objectKey = key.trim();
 
-    return res.json({
-      uploadUrl: mockUploadUrl,
+    // Only keys generated by this backend are signable, which also rejects path
+    // traversal and arbitrary bucket prefixes.
+    const parsed = parseObjectKey(objectKey);
+    if (!parsed) {
+      return res.status(400).json({ error: 'Invalid storage object key.' });
+    }
+
+    let application: { workerId: string; event: { agentId: string } } | null = null;
+
+    if (requiresApplicationOwnership(parsed.fileType)) {
+      const filter = applicationMediaKeyFilter(parsed.fileType, objectKey);
+
+      try {
+        application = filter
+          ? await prisma.application.findFirst({
+              where: filter,
+              select: { workerId: true, event: { select: { agentId: true } } },
+            })
+          : null;
+      } catch (error: any) {
+        // Without the owning application the request cannot be authorized, so
+        // fail closed instead of falling back to the key prefix.
+        console.error('[UPLOAD] Application lookup for media authorization failed:', error?.message || error);
+        return res.status(503).json({ error: 'Media authorization is unavailable right now. Please try again.' });
+      }
+
+      if (!application) {
+        return res.status(403).json({ error: 'Forbidden: you are not authorized to view this file.' });
+      }
+    }
+
+    if (!canReadObject({
       objectKey,
-      fileUrl: mockFileUrl,
-      isMock: true,
-    });
-  } catch (error) {
-    console.error('Error generating pre-signed URL:', error);
-    return res.status(500).json({ error: 'Failed to generate upload URL.' });
+      requesterId: req.user!.id,
+      requesterRole: req.user!.role,
+      application,
+    })) {
+      return res.status(403).json({ error: 'Forbidden: you are not authorized to view this file.' });
+    }
+
+    const signed = await createSignedObjectUrl(STORAGE_BUCKET(), objectKey, 3600);
+    return res.json({ url: signed.url, expiresAt: signed.expiresAt });
+  } catch (error: any) {
+    console.error('[UPLOAD] Signing media URL failed:', error?.message || error);
+    return res.status(502).json({ error: 'File could not be loaded right now. Please try again.' });
   }
 });
 
-// GET /api/upload/diagnostics - ADMIN only, read-only S3 self-check.
-// Answers "why does the browser PUT fail?" using the SERVER's real credentials: it presigns a
-// PUT the same way the browser flow does, performs it against a single fixed probe key, and
-// reports only the S3 status/error code/message/request id. It never returns the presigned URL
-// (which would be a live upload capability), the secret key, or any user file. The probe
-// overwrites the same key every run, so it cannot accumulate objects.
+/**
+ * GET /api/upload/diagnostics - ADMIN only, read-only storage self-check.
+ * Reports bucket reachability and configuration names. Never returns keys,
+ * object contents, or signed URLs.
+ */
 router.get('/diagnostics', authenticate, requireRole(['ADMIN']), async (_req: AuthRequest, res: Response) => {
-  if (!process.env.AWS_ACCESS_KEY_ID || process.env.AWS_ACCESS_KEY_ID === 'mock_access_key') {
-    return res.status(400).json({ error: 'S3 is not configured in this environment (mock credentials).' });
+  if (!process.env.SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY) {
+    return res.status(400).json({ error: 'Supabase Storage is not configured in this environment.' });
   }
 
-  const bucket = process.env.AWS_S3_BUCKET || 'gigcater-uploads';
-  const region = await s3Client.config.region();
-  const objectKey = 'diagnostics/healthcheck.txt';
-  const accessKeyId = process.env.AWS_ACCESS_KEY_ID;
-
   try {
-    const uploadUrl = await getSignedUrl(
-      s3Client,
-      new PutObjectCommand({ Bucket: bucket, Key: objectKey, ContentType: 'text/plain' }),
-      { expiresIn: 300 }
-    );
-    // Only non-sensitive parts of the URL are reported.
-    const signedHeaders = new URL(uploadUrl).searchParams.get('X-Amz-SignedHeaders');
+    const bucket = await checkBucket(STORAGE_BUCKET());
 
-    const putRes = await fetch(uploadUrl, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'text/plain' },
-      body: 'gigcater-s3-healthcheck',
-    });
-    const xml = await putRes.text();
-    const pick = (tag: string) => (xml.match(new RegExp(`<${tag}>(.*?)</${tag}>`)) || [])[1];
-
-    return res.json({
-      ok: putRes.ok,
-      status: putRes.status,
+    return res.status(bucket.reachable ? 200 : 502).json({
+      ok: bucket.reachable,
+      provider: 'supabase-storage',
       bucket,
-      region,
-      host: `${bucket}.s3.${region}.amazonaws.com`,
-      signedHeaders,
-      // Distinguishes "wrong key" (InvalidAccessKeyId) from "key lacks permission" (AccessDenied)
-      // without revealing the key itself.
-      accessKeyHint: accessKeyId ? `${accessKeyId.slice(0, 4)}...${accessKeyId.slice(-4)}` : undefined,
-      objectKey,
-      errorCode: pick('Code'),
-      errorMessage: pick('Message'),
-      requestId: pick('RequestId'),
+      // Configuration presence only — never the key values.
+      configured: {
+        url: true,
+        serviceRoleKey: true,
+        anonKey: !!process.env.SUPABASE_ANON_KEY,
+      },
     });
-  } catch (error) {
-    console.error('S3 diagnostics probe failed:', error instanceof Error ? error.message : error);
-    return res.status(500).json({ error: 'S3 diagnostics probe failed to run.' });
-  }
-});
-
-// ❌ MOCK S3 UPLOAD DISABLED IN PRODUCTION
-// This endpoint is only available in development mode and requires authentication + validation.
-// In production (NODE_ENV === 'production'), any request to /mock-s3-upload returns 403 Forbidden.
-//
-// In development, the handler below requires a valid auth token and validates file type, size and path.
-router.put('/mock-s3-upload', authenticate, requireRole(['WORKER', 'AGENT']), express.raw({ type: '*/*', limit: '5mb' }), (req, res) => {
-  try {
-    const key = req.query.key as string;
-    if (!key) return res.status(400).json({ error: 'Missing key.' });
-
-    // Check we're not in production — production must fail closed
-    if (process.env.NODE_ENV === 'production') {
-      return res.status(403).json({ error: 'Mock uploads disabled in production.' });
-    }
-
-    // Validate file path to prevent directory traversal
-    const cleanKey = key.split('/').filter(segment => segment && segment !== '..' && segment !== '..').join('/');
-    if (!cleanKey || cleanKey.includes('..')) {
-      return res.status(400).json({ error: 'Invalid file path.' });
-    }
-
-    // Validate that the key references a valid upload area (not private ID proof)
-    // Private keys start with 'private/' and contain sensitive ID proof documents
-    if (cleanKey.startsWith('private/')) {
-      return res.status(403).json({ error: 'ID proof documents cannot be uploaded via mock S3.' });
-    }
-
-    const safeKey = cleanKey;
-    const destPath = path.join(STORAGE_ROOT, safeKey);
-    fs.mkdirSync(path.dirname(destPath), { recursive: true });
-    fs.writeFileSync(destPath, req.body as Buffer);
-
-    return res.status(200).json({ message: 'File upload simulated successfully via mock S3.' });
-  } catch (error) {
-    console.error('Error saving mock upload:', error);
-    return res.status(500).json({ error: 'Failed to save uploaded file.' });
+  } catch (error: any) {
+    console.error('[UPLOAD] Storage diagnostics failed:', error?.message || error);
+    return res.status(500).json({ error: 'Storage diagnostics could not run.' });
   }
 });
 

@@ -1,7 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { api, EventItem, ApplicationItem, AdditionalWorker } from '../api';
 import { parseTimeString, formatTimeLabel } from '../timeUtils';
-import { resolveUploadedFileUrl } from '../mediaUrl';
+import { useMediaUrl } from '../mediaUrl';
+import { SecureImage } from './SecureImage';
 import {
   Calendar,
   PlusCircle,
@@ -147,9 +148,8 @@ export const AgentDashboard: React.FC<AgentDashboardProps> = ({ activeTab, setAc
     setPaymentProofUploading(true);
     setErrorMsg(null);
     try {
-      const presigned = await api.getPresignedUrl('paymentProof', file.name);
-      await api.uploadToPresignedUrl(presigned.uploadUrl, file);
-      setPaymentProofKey(presigned.objectKey);
+      const uploaded = await api.uploadFile('paymentProof', file);
+      setPaymentProofKey(uploaded.objectKey);
     } catch (err: any) {
       setErrorMsg(`Failed to upload payment proof: ${err.message}`);
     } finally {
@@ -183,8 +183,12 @@ export const AgentDashboard: React.FC<AgentDashboardProps> = ({ activeTab, setAc
     }
   };
 
-  // Helper: get the worker's profile photo URL from their profilePhotoKey
-  const getWorkerPhotoUrl = (profilePhotoKey?: string | null): string | null => resolveUploadedFileUrl(profilePhotoKey);
+  // Signed URLs for the currently open worker/attendance modal (private bucket).
+  const selectedProfilePhotoKey = selectedWorkerApp?.worker?.workerProfile?.profilePhotoKey;
+  const selectedProfilePhotoUrl = useMediaUrl(selectedProfilePhotoKey);
+  const selectedCheckInPhotoUrl = useMediaUrl(selectedWorkerApp?.checkInPhoto);
+  const selectedCheckOutPhotoUrl = useMediaUrl(selectedWorkerApp?.checkOutPhoto);
+  const selectedPaymentProofUrl = useMediaUrl(selectedWorkerApp?.paymentProofKey);
 
   // Renders one of the 3 comparison photos (Profile / In-Time / Out-Time) — tap to enlarge,
   // or a clear "Not uploaded yet" placeholder when that photo doesn't exist. Never a stock image.
@@ -638,9 +642,9 @@ export const AgentDashboard: React.FC<AgentDashboardProps> = ({ activeTab, setAc
                       <div>
                         <div className="flex items-center gap-3">
                           {/* Worker Photo Avatar */}
-                          {getWorkerPhotoUrl(prof?.profilePhotoKey) ? (
-                            <img
-                              src={getWorkerPhotoUrl(prof?.profilePhotoKey)!}
+                          {prof?.profilePhotoKey ? (
+                            <SecureImage
+                              objectKey={prof.profilePhotoKey}
                               alt={prof?.name || 'Worker'}
                               className="w-11 h-11 rounded-2xl object-cover shadow-md border-2 border-emerald-200"
                             />
@@ -964,9 +968,9 @@ export const AgentDashboard: React.FC<AgentDashboardProps> = ({ activeTab, setAc
               <div className="flex justify-between items-start border-b border-slate-100 pb-4">
                 <div className="flex items-center gap-3">
                   {/* Worker profile photo in modal */}
-                  {getWorkerPhotoUrl(prof?.profilePhotoKey) ? (
-                    <img
-                      src={getWorkerPhotoUrl(prof?.profilePhotoKey)!}
+                  {prof?.profilePhotoKey ? (
+                    <SecureImage
+                      objectKey={prof.profilePhotoKey}
                       alt={prof?.name || 'Worker'}
                       className="w-14 h-14 rounded-2xl object-cover shadow-lg border-2 border-emerald-300 shrink-0"
                     />
@@ -1006,9 +1010,9 @@ export const AgentDashboard: React.FC<AgentDashboardProps> = ({ activeTab, setAc
                   Compare the profile face against the in-time and out-time photos before confirming this worker. Tap any photo to enlarge.
                 </p>
                 <div className="grid grid-cols-3 gap-3">
-                  {renderComparisonPhoto('Profile Photo', getWorkerPhotoUrl(prof?.profilePhotoKey), 'border-slate-300')}
-                  {renderComparisonPhoto('In-Time Photo', resolveUploadedFileUrl(selectedWorkerApp.checkInPhoto), 'border-emerald-300')}
-                  {renderComparisonPhoto('Out-Time Photo', resolveUploadedFileUrl(selectedWorkerApp.checkOutPhoto), 'border-amber-300')}
+                  {renderComparisonPhoto('Profile Photo', selectedProfilePhotoUrl, 'border-slate-300')}
+                  {renderComparisonPhoto('In-Time Photo', selectedCheckInPhotoUrl, 'border-emerald-300')}
+                  {renderComparisonPhoto('Out-Time Photo', selectedCheckOutPhotoUrl, 'border-amber-300')}
                 </div>
               </div>
 
@@ -1155,9 +1159,9 @@ export const AgentDashboard: React.FC<AgentDashboardProps> = ({ activeTab, setAc
                         {selectedWorkerApp.paymentReference && (
                           <div>Reference/UTR: <span className="font-mono font-bold">{selectedWorkerApp.paymentReference}</span></div>
                         )}
-                        {selectedWorkerApp.paymentProofKey && (
+                        {selectedWorkerApp.paymentProofKey && selectedPaymentProofUrl && (
                           <a
-                            href={resolveUploadedFileUrl(selectedWorkerApp.paymentProofKey)!}
+                            href={selectedPaymentProofUrl}
                             target="_blank"
                             rel="noopener noreferrer"
                             className="inline-block underline font-bold"

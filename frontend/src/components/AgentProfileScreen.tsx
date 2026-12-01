@@ -71,9 +71,8 @@ export const AgentProfileScreen: React.FC<AgentProfileScreenProps> = ({ onProfil
     setError(null);
 
     try {
-      const presigned = await api.getPresignedUrl('profilePhoto', file.name);
-      await api.uploadToPresignedUrl(presigned.uploadUrl, file);
-      setPhotos(presigned.fileUrl || presigned.objectKey);
+      const uploaded = await api.uploadFile('profilePhoto', file);
+      setPhotos(uploaded.objectKey);
       setSuccessMsg('Agent photo uploaded successfully.');
     } catch (err: any) {
       setError(`Failed to upload photo: ${err.message}`);
@@ -91,9 +90,8 @@ export const AgentProfileScreen: React.FC<AgentProfileScreenProps> = ({ onProfil
     setError(null);
 
     try {
-      const presigned = await api.getPresignedUrl('idProof', file.name);
-      await api.uploadToPresignedUrl(presigned.uploadUrl, file);
-      setOriginalProofDoc(presigned.objectKey);
+      const uploaded = await api.uploadFile('idProof', file);
+      setOriginalProofDoc(uploaded.objectKey);
       setSuccessMsg('Original identity/visa proof document uploaded successfully.');
     } catch (err: any) {
       setError(`Failed to upload proof document: ${err.message}`);

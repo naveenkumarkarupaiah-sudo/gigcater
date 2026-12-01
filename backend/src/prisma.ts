@@ -86,18 +86,12 @@ export const memoryDb = {
   complaints: [] as any[],
 };
 
-import { initializeFirebaseDatabase } from './firebase';
-
-export async function checkDatabaseConnection() {
-  initializeFirebaseDatabase();
+export async function checkDatabaseConnection(): Promise<boolean> {
   try {
-    await prisma.$connect();
     await prisma.$queryRaw`SELECT 1`;
     isDbConnected = true;
-    console.log('✅ PostgreSQL database connected successfully via Prisma.');
-  } catch (error) {
+  } catch {
     isDbConnected = false;
-    console.warn('⚠️ Could not connect to PostgreSQL database on localhost:5432.');
-    console.warn('ℹ️ Firebase Project "gigcater-72cc4" database & fallback in-memory database enabled for seamless local dev & instant testing.');
   }
+  return isDbConnected;
 }

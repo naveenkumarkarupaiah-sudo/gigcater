@@ -4,6 +4,7 @@ import path from 'path';
 import { prisma, isDbConnected, memoryDb } from '../prisma';
 import { authenticate, requireRole, AuthRequest } from '../middleware/auth';
 import { STORAGE_ROOT } from './upload';
+import { STORAGE_BUCKET, downloadObject } from '../supabase';
 
 const router = Router();
 
@@ -258,20 +259,41 @@ router.get('/id-proof/:role/:userId', authenticate, async (req: AuthRequest, res
       return res.status(404).json({ error: 'No ID proof document found for this user.' });
     }
 
-    // Real S3 mode: the stored value is already a full URL — hand back a redirect.
+    // Legacy S3 mode: the stored value is already a full URL — hand back a redirect.
     if (idProofKey.startsWith('http://') || idProofKey.startsWith('https://')) {
       return res.redirect(idProofKey);
     }
 
-    // Local/mock storage mode: stream the file straight from disk.
     const safeKey = idProofKey.split('/').filter((s: string) => s && s !== '..').join('/');
-    const filePath = path.join(STORAGE_ROOT, safeKey);
-    if (!fs.existsSync(filePath)) {
-      return res.status(404).json({ error: 'ID proof file not found in storage.' });
-    }
 
     res.setHeader('Cache-Control', 'no-store');
-    return res.sendFile(filePath);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+
+    // Legacy local/mock storage: stream the file straight from disk.
+    const filePath = path.join(STORAGE_ROOT, safeKey);
+    if (fs.existsSync(filePath)) {
+      return res.sendFile(filePath);
+    }
+
+    // Supabase private bucket: the service-role key stays server-side, and the
+    // browser only ever receives the bytes after the authorization check above.
+    try {
+      const buffer = await downloadObject(STORAGE_BUCKET(), safeKey);
+      const lower = safeKey.toLowerCase();
+      const contentType = lower.endsWith('.pdf')
+        ? 'application/pdf'
+        : lower.endsWith('.png')
+          ? 'image/png'
+          : lower.endsWith('.webp')
+            ? 'image/webp'
+            : 'image/jpeg';
+
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Content-Disposition', 'inline; filename="id-proof"');
+      return res.send(buffer);
+    } catch {
+      return res.status(404).json({ error: 'ID proof file not found in storage.' });
+    }
   } catch (error) {
     console.error('Error retrieving ID proof:', error);
     return res.status(500).json({ error: 'Failed to retrieve ID proof document.' });

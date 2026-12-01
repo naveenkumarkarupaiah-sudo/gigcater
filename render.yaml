@@ -1,0 +1,65 @@
+# GigCater staging blueprint.
+#
+# This file declares ONLY two new staging services. The existing production
+# frontend and backend were created manually in the Render dashboard and are not
+# managed here, so applying this blueprint does not modify, redeploy or delete
+# them.
+#
+# Nothing is created until a human clicks "Apply" in Render -> Blueprints
+# (or calls the Render API). Every secret is `sync: false`, which means Render
+# prompts for the value in the dashboard and never takes it from git.
+services:
+  - type: web
+    name: gigcater-staging-api
+    runtime: node
+    plan: free
+    region: singapore
+    branch: migration/supabase-auth-storage
+    rootDir: backend
+    buildCommand: npm ci --include=dev && npm run prisma:generate && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    autoDeployTrigger: 'off'
+    envVars:
+      - key: NODE_VERSION
+        value: '24.19.0'
+      - key: NODE_ENV
+        value: production
+      - key: GIGCATER_ENV_FILE
+        value: .env.staging
+      - key: DATABASE_URL
+        sync: false # Supabase STAGING session-pooler URL, sslmode=require
+      - key: JWT_SECRET
+        generateValue: true
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_ANON_KEY
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: SUPABASE_BUCKET
+        value: gigcater-private
+      - key: CORS_ORIGIN
+        sync: false # staging frontend origin, comma-separated if several
+
+  - type: web
+    name: gigcater-staging-web
+    runtime: static
+    branch: migration/supabase-auth-storage
+    rootDir: frontend
+    buildCommand: npm ci && npm run build
+    staticPublishPath: dist
+    autoDeployTrigger: 'off'
+    envVars:
+      - key: NODE_VERSION
+        value: '24.19.0'
+      - key: VITE_API_BASE
+        sync: false # https://gigcater-staging-api.onrender.com/api
+      - key: VITE_SUPABASE_URL
+        sync: false
+      - key: VITE_SUPABASE_ANON_KEY
+        sync: false
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html

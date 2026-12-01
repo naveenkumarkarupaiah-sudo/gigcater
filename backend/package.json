@@ -5,16 +5,17 @@
   "main": "dist/index.js",
   "scripts": {
     "dev": "ts-node-dev --respawn --transpile-only src/index.ts",
+    "dev:staging": "ts-node-dev --respawn --transpile-only src/index.ts --staging",
     "build": "tsc",
     "start": "node dist/index.js",
-    "test": "tsc && node --test dist/utils/authorization.test.js",
+    "test": "tsc && node --test dist/env.test.js dist/utils/authorization.test.js dist/utils/identity.test.js dist/utils/upload-validation.test.js",
+    "smoke:staging": "node scripts/staging-smoke.mjs",
     "prisma:generate": "prisma generate",
     "prisma:migrate": "prisma migrate dev"
   },
   "dependencies": {
-    "@aws-sdk/client-s3": "^3.600.0",
-    "@aws-sdk/s3-request-presigner": "^3.600.0",
     "@prisma/client": "^5.16.0",
+    "@supabase/supabase-js": "^2.119.2",
     "cors": "^2.8.5",
     "dotenv": "^16.4.5",
     "express": "^4.19.2",

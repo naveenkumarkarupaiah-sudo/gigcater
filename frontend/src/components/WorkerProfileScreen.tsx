@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { api, WorkerProfile } from '../api';
-import { resolveUploadedFileUrl } from '../mediaUrl';
+import { SecureImage } from './SecureImage';
 import { UserCheck, ShieldCheck, UploadCloud, CheckCircle, FileText, Camera, Award, Sparkles, Phone, User, Calendar, Wallet } from 'lucide-react';
 
 interface WorkerProfileScreenProps {
@@ -79,13 +79,14 @@ export const WorkerProfileScreen: React.FC<WorkerProfileScreenProps> = ({ userId
     setError(null);
 
     try {
-      const presigned = await api.getPresignedUrl(fileType, file.name);
-      await api.uploadToPresignedUrl(presigned.uploadUrl, file);
+      const uploaded = await api.uploadFile(fileType, file);
 
       if (fileType === 'profilePhoto') {
-        setProfilePhotoKey(presigned.objectKey);
+        setProfilePhotoKey(uploaded.objectKey);
       } else {
-        setIdProofKey(presigned.objectKey);
+        // ID proofs live in a private bucket and are only fetched through the
+        // authenticated backend route, so the key is what gets persisted.
+        setIdProofKey(uploaded.objectKey);
       }
       setSuccessMsg(`${fileType === 'profilePhoto' ? 'Profile Photo' : 'ID Proof'} uploaded successfully.`);
     } catch (err: any) {
@@ -307,8 +308,8 @@ export const WorkerProfileScreen: React.FC<WorkerProfileScreenProps> = ({ userId
                 </div>
                 <div className="mb-2.5 space-y-1.5">
                   {profilePhotoKey ? (
-                    <img
-                      src={resolveUploadedFileUrl(profilePhotoKey)!}
+                    <SecureImage
+                      objectKey={profilePhotoKey}
                       alt="Profile preview"
                       className="w-20 h-20 rounded-xl object-cover border-2 border-emerald-300 shadow-sm"
                     />
